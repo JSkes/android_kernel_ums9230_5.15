@@ -1,0 +1,82 @@
+name: probe-ack-6.1
+
+# Step 3 of the 6.1 bring-up plan: prove the toolchain builds a pristine
+# ACK android14-6.1 arm64 Image before any Unisoc code is ported in.
+# Copy to .github/workflows/probe-ack-6.1.yml on branch x6525-6.1-bringup.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ack_tag:
+        description: "ACK tag to build"
+        default: "android14-6.1.155_r00"
+      clang_ver:
+        description: "Clang from ACK build.config.constants (CLANG_VERSION)"
+        default: "r487747c"
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Install host deps
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev lz4 cpio xz-utils python3 curl git
+
+      - name: Fetch ACK (shallow, tag only)
+        env:
+          ACK_TAG: ${{ inputs.ack_tag }}
+        run: |
+          set -euo pipefail
+          git init ack
+          cd ack
+          git remote add origin https://github.com/aosp-mirror/kernel_common.git
+          timeout 600 git fetch --depth 1 --no-tags origin "refs/tags/${ACK_TAG}:refs/tags/${ACK_TAG}"
+          git checkout --detach "refs/tags/${ACK_TAG}"
+          head -n 4 Makefile
+          # Fail early if the input clang does not match what this ACK expects.
+          want="$(sed -n 's/^CLANG_VERSION=//p' build.config.constants)"
+          echo "ACK expects clang: ${want}"
+          test "${want}" = "${{ inputs.clang_ver }}" || { echo "clang_ver input != ${want}"; exit 1; }
+
+      - name: Fetch AOSP clang
+        env:
+          CLANG_VER: ${{ inputs.clang_ver }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/clang"
+          # [UNVERIFIED] URL pattern; if it 404s, take the prebuilts path from the ACK's build/ tree.
+          url="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-${CLANG_VER}.tar.gz"
+          timeout 900 curl -fsSL --retry 3 -o /tmp/clang.tgz "$url"
+          tar -xzf /tmp/clang.tgz -C "$HOME/clang"
+          "$HOME/clang/bin/clang" --version | head -n 1
+
+      - name: Configure (gki_defconfig, LTO/CFI off for probe)
+        working-directory: ack
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/clang/bin:$PATH"
+          M=(ARCH=arm64 LLVM=1 LLVM_IAS=1 O=../out)
+          make "${M[@]}" gki_defconfig
+          scripts/config --file ../out/.config \
+            -d LTO_CLANG_THIN -d LTO_CLANG_FULL -e LTO_NONE \
+            -d CFI_CLANG -d SHADOW_CALL_STACK -d DEBUG_INFO_BTF
+          make "${M[@]}" olddefconfig
+
+      - name: Build Image
+        working-directory: ack
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/clang/bin:$PATH"
+          timeout 4800 make ARCH=arm64 LLVM=1 LLVM_IAS=1 O=../out -j"$(nproc)" Image
+          ls -l ../out/arch/arm64/boot/Image
+          make ARCH=arm64 LLVM=1 LLVM_IAS=1 O=../out -s kernelrelease
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ack-probe-Image
+          path: out/arch/arm64/boot/Image
+          if-no-files-found: error
