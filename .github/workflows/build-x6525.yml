@@ -77,7 +77,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ReSukiSU/ReSukiSU
-          ref: main
+          ref: 07ca95c7633ef9eacdad4690c25487610b5720ef
           path: common/ReSukiSU
           fetch-depth: 0
 
